@@ -9,6 +9,20 @@ app = FastAPI()
 model = joblib.load("rf-model/turnover_model_with_mock.pkl")
 EXPECTED_FEATURES = int(getattr(model, "n_features_in_", 0))
 MODEL_FEATURE_NAMES = [str(name) for name in getattr(model, "feature_names_in_", [])]
+
+# Canonical training schema (index order used during model training).
+TRAINED_FEATURE_NAMES = [
+    "career_growth",
+    "compensation",
+    "training",
+    "management_support",
+    "skill_match",
+    "role_clarity",
+    "major_match",
+    "job_satisfaction",
+    "organizational_commitment",
+]
+
 BASE_DIR = Path(__file__).resolve().parent
 WEB_DIR = BASE_DIR.parent / "web"
 MOCKUP_HTML = WEB_DIR / "index.html"
@@ -25,55 +39,41 @@ def to_camel_case(name: str) -> str:
 
 
 def resolved_model_feature_names() -> list[str]:
-    if MODEL_FEATURE_NAMES:
-        return MODEL_FEATURE_NAMES
-    if EXPECTED_FEATURES > 0:
-        return [f"feature_{i}" for i in range(1, EXPECTED_FEATURES + 1)]
-    return []
+    # API request order is fixed to the training schema.
+    return TRAINED_FEATURE_NAMES
 
 
 RESOLVED_MODEL_FEATURE_NAMES = resolved_model_feature_names()
 API_FEATURE_NAMES = [to_camel_case(name) for name in RESOLVED_MODEL_FEATURE_NAMES]
+LOW_RISK_MAX = 0.35
+HIGH_RISK_MIN = 0.60
 
 def risk_level(prob):
-    if prob < 0.3:
+    if prob < LOW_RISK_MAX:
         return "Low"
-    elif prob < 0.6:
+    elif prob < HIGH_RISK_MIN:
         return "Medium"
     else:
         return "High"
 
 
 def to_feature_vector(data: dict) -> np.ndarray:
-    # Accept list payloads and named-feature payloads for readable API input.
-    if "features" in data:
-        raw_features = data["features"]
-    elif all(
-        key in data
-        for key in [
-            "job_satisfaction",
-            "organizational_commitment",
-            "work_stress",
-        ]
-    ):
-        raw_features = [
-            data["job_satisfaction"],
-            data["organizational_commitment"],
-            data["work_stress"],
-        ]
-    else:
+    # Accept either {'features': ...} or direct JSON object payload.
+    raw_features = data.get("features", data)
+
+    if not isinstance(raw_features, (dict, list)):
         raise HTTPException(
             status_code=422,
             detail=(
-                "Invalid payload. Send {'features': {...}} with named keys or "
-                "{'features': [...]} with ordered values."
+                "Invalid payload. Send a JSON object with feature keys or "
+                "{'features': {...}} / {'features': [...]}"
             ),
         )
 
     if isinstance(raw_features, dict):
         values = []
         missing = []
-        for model_name, api_name in zip(RESOLVED_MODEL_FEATURE_NAMES, API_FEATURE_NAMES):
+        for model_name, api_name in zip(TRAINED_FEATURE_NAMES, API_FEATURE_NAMES):
             if api_name in raw_features:
                 values.append(raw_features[api_name])
             elif model_name in raw_features:
@@ -89,6 +89,7 @@ def to_feature_vector(data: dict) -> np.ndarray:
                     "message": "Missing required feature fields.",
                     "missing": missing,
                     "expected_keys": API_FEATURE_NAMES,
+                    "expected_model_keys": TRAINED_FEATURE_NAMES,
                 },
             )
 
@@ -108,12 +109,16 @@ def to_feature_vector(data: dict) -> np.ndarray:
             detail="All feature values must be numeric.",
         )
 
-    if EXPECTED_FEATURES and len(features) != EXPECTED_FEATURES:
+    if len(features) != len(TRAINED_FEATURE_NAMES):
         raise HTTPException(
             status_code=400,
             detail={
-                "message": f"Model expects {EXPECTED_FEATURES} features but received {len(features)}.",
+                "message": (
+                    f"Input must contain {len(TRAINED_FEATURE_NAMES)} features "
+                    f"in this order: {TRAINED_FEATURE_NAMES}."
+                ),
                 "expected_keys": API_FEATURE_NAMES,
+                "expected_model_keys": TRAINED_FEATURE_NAMES,
             },
         )
 
@@ -138,10 +143,21 @@ def recommendation_page():
 def model_info():
     return {
         "expected_features": EXPECTED_FEATURES,
+        "trained_feature_names": TRAINED_FEATURE_NAMES,
+        "request_feature_order": TRAINED_FEATURE_NAMES,
         "model_feature_names": RESOLVED_MODEL_FEATURE_NAMES,
+        "model_internal_feature_names": MODEL_FEATURE_NAMES,
         "api_feature_names": API_FEATURE_NAMES,
+        "risk_level_thresholds": {
+            "low_lt": LOW_RISK_MAX,
+            "medium_gte_and_lt": [LOW_RISK_MAX, HIGH_RISK_MIN],
+            "high_gte": HIGH_RISK_MIN,
+        },
         "request_example": {
             "features": {name: 0.0 for name in API_FEATURE_NAMES}
+        },
+        "request_example_ordered_array": {
+            "features": [0.0 for _ in TRAINED_FEATURE_NAMES]
         },
     }
 
